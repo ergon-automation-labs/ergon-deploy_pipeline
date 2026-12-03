@@ -93,4 +93,18 @@ defmodule BotArmyDeployPipeline.DeployTest do
       refute Deploy.error_summary(:deployment_failed) == ""
     end
   end
+
+  describe "verification_summary/1" do
+    test "only a confirmed beam counts as verified" do
+      assert Deploy.verification_summary(%{"air" => true})
+    end
+
+    test "an unverified node is not reported as verified" do
+      # :unverified means the script accepted exit 0 without reading the beam.
+      refute Deploy.verification_summary(%{"air" => :unverified})
+      refute Deploy.verification_summary(%{"air" => true, "mini" => :unverified})
+      refute Deploy.verification_summary(%{})
+      refute Deploy.verification_summary(nil)
+    end
+  end
 end

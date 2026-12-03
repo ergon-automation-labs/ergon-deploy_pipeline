@@ -125,7 +125,8 @@ defmodule BotArmyDeployPipeline.Deploy do
          nodes: nodes,
          status: :success,
          handler: :v1_salt_launchd,
-         verification: verification
+         verification: verification,
+         verified_running: verification_summary(verification)
        }}
     else
       Logger.error("[Deploy.v1] Deployment failed on some nodes: #{inspect(errors)}")
@@ -256,6 +257,25 @@ defmodule BotArmyDeployPipeline.Deploy do
   end
 
   def failure_tail(_), do: ""
+
+  @doc """
+  Did the node confirm the beam runs the deployed version?
+
+  `verification` maps node → `true | :unverified | false` (see read_verification/3).
+  Only `true` is a confirmation; `:unverified` means the script accepted exit 0 without
+  reading the beam, and must not be reported as verified. The consumer used to read
+  `result["verified_running"]` from a map with atom keys, so every job recorded
+  `verified_running: false` — including the ones that had printed "Verified on air:
+  beam runs v0.5.10" (measured 2026-12-02: job deploy-1796259335-2013, completed,
+  verified_version 0.5.10, verified_running false).
+  """
+  def verification_summary(verification) when is_map(verification) do
+    # An empty map is not a pass: Enum.all?/2 on %{} is true, which is the shape that
+    # reports "verified" for a deploy that verified nothing.
+    map_size(verification) > 0 and Enum.all?(verification, &(elem(&1, 1) == true))
+  end
+
+  def verification_summary(_), do: false
 
   @doc """
   One sentence for the job record, from whatever the failure returned.

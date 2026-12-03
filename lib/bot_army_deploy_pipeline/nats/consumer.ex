@@ -512,9 +512,13 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
                 {:ok, result} ->
                   Logger.info("[Deploy #{job_id}] Skill execution completed: #{inspect(bot)}")
 
-                  # Verify the deployment
-                  verified_version = result["verified_version"] || version
-                  verified_running = result["verified_running"] || false
+                  # Verify the deployment. The skill returns atom keys; read both
+                  # shapes so a string-keyed producer cannot silently report false.
+                  verified_version =
+                    result[:verified_version] || result["verified_version"] || version
+
+                  verified_running =
+                    result[:verified_running] || result["verified_running"] || false
 
                   BotArmyDeployPipeline.JobTracker.complete_job(
                     job_id,
