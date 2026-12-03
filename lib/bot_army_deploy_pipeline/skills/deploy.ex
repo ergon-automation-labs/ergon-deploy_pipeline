@@ -150,7 +150,10 @@ defmodule BotArmyDeployPipeline.Skills.Deploy do
 
       {:error, reason} ->
         Logger.error("[Deploy] v1 failed: #{inspect(reason)}")
-        {:error, :deployment_failed}
+        # Do not erase the cause: the job record is what an operator reads first, and
+        # `error: :deployment_failed` names nothing (measured 2026-12-02: a job read
+        # failed while the release was already running).
+        {:error, reason}
     end
   end
 

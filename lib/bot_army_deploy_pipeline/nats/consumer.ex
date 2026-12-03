@@ -270,6 +270,21 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
     end
   end
 
+  # The job record is the first thing an operator reads. Carry the node's detail
+  # (e.g. salt's "No matching sls found …") instead of the atom — measured
+  # 2026-12-02, a job recorded `error=:deployment_failed` while the release was
+  # already running, which sent the operator to the fallback path.
+  defp fail_deploy(job_id, bot, payload, reason) do
+    summary = BotArmyDeployPipeline.Deploy.error_summary(reason)
+    Logger.error("[Deploy #{job_id}] Skill execution failed: #{inspect(reason)}")
+    BotArmyDeployPipeline.JobTracker.fail_job(job_id, summary)
+
+    publish_deploy_outcome("ops.deploy.failed", bot, payload, %{
+      error: summary,
+      job_id: job_id
+    })
+  end
+
   # Body: {"bot": "name", "target": "air", "version": "1.2.3"} — target
   # optional (defaults to this node), version optional. Merges live JobTracker
   # state with the durable DeployLedger: "is it going now?" answers from
@@ -517,13 +532,7 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
                   })
 
                 {:error, reason} ->
-                  Logger.error("[Deploy #{job_id}] Skill execution failed: #{inspect(reason)}")
-                  BotArmyDeployPipeline.JobTracker.fail_job(job_id, inspect(reason))
-
-                  publish_deploy_outcome("ops.deploy.failed", bot, payload, %{
-                    error: inspect(reason),
-                    job_id: job_id
-                  })
+                  fail_deploy(job_id, bot, payload, reason)
               end
             end)
 

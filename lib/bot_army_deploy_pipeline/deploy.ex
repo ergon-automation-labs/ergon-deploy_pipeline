@@ -203,13 +203,76 @@ defmodule BotArmyDeployPipeline.Deploy do
         end
 
       {output, exit_code} ->
-        Logger.error("[Deploy.v1] Deployment failed on #{node} (exit code: #{exit_code})")
+        detail = failure_tail(output)
+
+        Logger.error(
+          "[Deploy.v1] Deployment failed on #{node} (exit code: #{exit_code}): #{detail}"
+        )
 
         Logger.error("[Deploy.v1] Output:\n#{output}")
         DeployLedger.record_finished(bot_short, node, version, "failed")
-        {:error, :deployment_failed}
+        {:error, {:deployment_failed, exit_code, detail}}
     end
   end
+
+  @doc """
+  The line an operator needs from a failed deploy's output.
+
+  A job that records `state=failed, error=None` is worse than a loud failure: the
+  release had landed through a concurrent correctly-named event, so the operator was
+  sent to the fallback by an error that named nothing. The deploy script already says
+  what broke (`local: ["No matching sls found for 'bots.<x>' in env 'base'"]`) — carry
+  that instead of the atom.
+
+  Picks the last lines that look like a diagnosis, ANSI stripped, capped so a failed
+  state dump cannot become the job record.
+  """
+  @failure_markers [
+    "No matching sls found",
+    "Salt State Failures",
+    "✗",
+    "Error",
+    "error",
+    "failed"
+  ]
+  @failure_limit 400
+
+  def failure_tail(output) when is_binary(output) do
+    cleaned =
+      output
+      |> String.replace(~r/\e\[[0-9;]*[A-Za-z]/, "")
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+
+    picked =
+      cleaned
+      |> Enum.filter(fn line -> Enum.any?(@failure_markers, &String.contains?(line, &1)) end)
+      |> Enum.reject(&String.starts_with?(&1, "[Deploy.v1]"))
+      |> Enum.take(-3)
+
+    text = if picked == [], do: List.last(cleaned) || "", else: Enum.join(picked, " | ")
+    String.slice(text, 0, @failure_limit)
+  end
+
+  def failure_tail(_), do: ""
+
+  @doc """
+  One sentence for the job record, from whatever the failure returned.
+
+  `state=failed` with an atom tells the operator nothing; the node's detail does.
+  """
+  def error_summary({:deployment_failed, _exit_code, detail}) when is_binary(detail), do: detail
+
+  def error_summary({:deployment_failed, errors}) when is_list(errors) do
+    Enum.map_join(errors, "; ", fn
+      {:error, node, {:deployment_failed, _code, detail}} -> "#{node}: #{detail}"
+      {:error, node, reason} -> "#{node}: #{inspect(reason)}"
+      other -> inspect(other)
+    end)
+  end
+
+  def error_summary(reason), do: inspect(reason)
 
   # Read the deploy script's ground-truth verification record (written after
   # the script confirmed the target beam runs the deployed version). Returns
