@@ -18,6 +18,8 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   use GenServer
   require Logger
 
+  alias BotArmyLibraryRuntime.NATS.Requirements
+
   @reconnect_delay_ms 5000
   @version Mix.Project.config()[:version]
 
@@ -120,6 +122,7 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
         description: "Query job status by job_id (body: {job_id: \"deploy-1234567890-xxxx\"})"
       }
     ]
+    |> Enum.map(&Map.put(&1, :required, required_fields(&1.subject)))
   end
 
   defp subscribe(conn, subject) do
@@ -222,6 +225,23 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
     end
   end
 
+  # The one door here that cannot answer without a field. The row is where both the refusal
+  # and the advertised `required:` come from, so the two cannot drift.
+  @requires %{
+    "deploy.job.status" => ["job_id"],
+    "deploy.release.status" => []
+  }
+
+  @doc "The fields a converted door cannot answer without (empty for every other door)."
+  def required_fields(subject), do: Requirements.required(@requires, subject)
+
+  @doc false
+  # Public so a test can read the refusal without a broker: these doors publish.
+  def refuse_missing(subject, params) do
+    required = Requirements.required(@requires, subject)
+    Requirements.refuse(subject, required, Requirements.missing(params, required))
+  end
+
   # Handle request/reply for deploy.job.status
   # Request body: {"job_id": "deploy-1234567890-xxxx"}
   defp handle_job_status_request(msg, state) do
@@ -229,9 +249,22 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
       {:ok, %{"job_id" => job_id}} when is_binary(job_id) and job_id != "" ->
         handle_job_status_by_id(msg, job_id, state)
 
-      {:ok, _} ->
+      {:ok, payload} ->
+        # A blank or whitespace job_id is not a job id: the guard above accepts it as a
+        # binary, so the table is asked before the lookup runs.
+        required = Requirements.required(@requires, "deploy.job.status")
+
         response =
-          BotArmyLibraryRuntime.NATS.Reply.error("Request must include job_id", :invalid_request)
+          case Requirements.missing(payload, required) do
+            [] ->
+              BotArmyLibraryRuntime.NATS.Reply.error(
+                "job_id must be a non-empty string",
+                :invalid_request
+              )
+
+            missing ->
+              Requirements.refuse("deploy.job.status", required, missing)
+          end
 
         if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
 
