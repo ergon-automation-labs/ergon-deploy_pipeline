@@ -245,28 +245,36 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   # Handle request/reply for deploy.job.status
   # Request body: {"job_id": "deploy-1234567890-xxxx"}
   defp handle_job_status_request(msg, state) do
+    subject = "deploy.job.status"
+    required = Requirements.required(@requires, subject)
+
     case Jason.decode(msg.body || "{}") do
-      {:ok, %{"job_id" => job_id}} when is_binary(job_id) and job_id != "" ->
-        handle_job_status_by_id(msg, job_id, state)
-
       {:ok, payload} ->
-        # A blank or whitespace job_id is not a job id: the guard above accepts it as a
-        # binary, so the table is asked before the lookup runs.
-        required = Requirements.required(@requires, "deploy.job.status")
+        # The table is asked FIRST, before any lookup. A guard clause that accepted
+        # `job_id: "  "` used to send whitespace into `JobTracker.get_job/1`, which
+        # answered "not found:   " — a true statement about a job that cannot exist.
+        case Requirements.missing(payload, required) do
+          [] ->
+            case payload["job_id"] do
+              job_id when is_binary(job_id) ->
+                handle_job_status_by_id(msg, job_id, state)
 
-        response =
-          case Requirements.missing(payload, required) do
-            [] ->
-              BotArmyLibraryRuntime.NATS.Reply.error(
-                "job_id must be a non-empty string",
-                :invalid_request
-              )
+              # Present but the wrong type: the field was given, so this is not a missing
+              # field and must not say "required".
+              _other ->
+                response =
+                  BotArmyLibraryRuntime.NATS.Reply.error(
+                    "job_id must be a string",
+                    :invalid_job_id
+                  )
 
-            missing ->
-              Requirements.refuse("deploy.job.status", required, missing)
-          end
+                if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+            end
 
-        if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+          missing ->
+            response = Requirements.refuse(subject, required, missing)
+            if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+        end
 
       {:error, reason} ->
         response =

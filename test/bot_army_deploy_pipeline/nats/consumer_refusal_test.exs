@@ -8,8 +8,15 @@ defmodule BotArmyDeployPipeline.NATS.ConsumerRefusalTest do
   and the `origin` the consumer recorded inside `Tracing.with_consumer_span`. The same row
   also supplies the `required:` on the subject list the bot registers.
 
-  A `job_id` that is present but blank is *not* reported as missing — it was given, wrongly —
-  so it keeps a sentence of its own rather than borrowing the table's.
+  A `job_id` that is present but blank is missing; one that is present but not a string was
+  given, wrongly, and keeps a sentence of its own rather than borrowing the table's.
+
+  NOTE: this file asks `refuse_missing/2`, which is the table, not the door. The first
+  version of this change left the old `job_id != ""` guard clause in front of the table, so
+  `{"job_id": "  "}` still reached the lookup and answered "Job not found:   " — and these
+  tests could not see it, because they never went through the door. Only the live probe did.
+  The door's flow is private and needs a connection, so the guard was removed instead of
+  tested; the live probe is the evidence.
   """
   use ExUnit.Case, async: true
 
