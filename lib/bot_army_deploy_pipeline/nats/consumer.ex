@@ -23,6 +23,49 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   @reconnect_delay_ms 5000
   @version Mix.Project.config()[:version]
 
+  # The job table (JobTracker) and the durable ledger (DeployLedger) are both per node.
+  # The public status subjects are not: each node subscribes to `deploy.job.status` and
+  # `deploy.release.status` with no queue group, so a NATS request is delivered to exactly
+  # one of them, and the other node's half of the answer is invisible. Measured 2026-12-15:
+  # mini created and completed `[Job deploy-1797361346-3796] Completed - verified_running=true`
+  # while `make check-deploy-status JOB_ID=deploy-1797361346-3796` answered
+  # `{"code":"not_found"}` six times out of six, because air took the request and air had
+  # never heard of the job. "not found" has to mean no node has it, so a miss on the public
+  # subject is forwarded to the peer's node-scoped subject before it is reported. The
+  # scoped handler never forwards — that is what keeps two nodes from ping-ponging.
+  @peer_nodes ~w(air mini)
+  @peer_timeout_ms 1_500
+  @node_scoped_prefixes ~w(deploy.job.status deploy.release.status)
+
+  @doc """
+  The other deploy pipeline nodes a status query may have to be forwarded to.
+
+  Two today (air, mini). Returned as data rather than hardcoded at the call site so the
+  test can ask what was asked without a broker.
+  """
+  @spec peer_nodes(String.t()) :: [String.t()]
+  def peer_nodes(node_id), do: Enum.reject(@peer_nodes, &(&1 == node_id))
+
+  @doc false
+  # Public so a test can prove the forward with an injected request function. The real
+  # caller passes `fn subject, body, timeout -> Gnat.request(conn, subject, body,
+  # receive_timeout: timeout) end`. A peer that answers with an error body is not a
+  # usable answer, so only `{:ok, %{body: body}}` counts and a timeout falls through.
+  def ask_peer(node_id, subject, body, request, timeout_ms \\ @peer_timeout_ms) do
+    Enum.find_value(peer_nodes(node_id), fn peer ->
+      case request.("#{subject}.#{peer}", body, timeout_ms) do
+        {:ok, %{body: reply}} when is_binary(reply) -> reply
+        _other -> nil
+      end
+    end)
+  end
+
+  @doc "True for the node-scoped mirror of a status subject (`deploy.job.status.mini`)."
+  @spec node_scoped_status?(String.t()) :: boolean()
+  def node_scoped_status?(subject) do
+    Enum.any?(@node_scoped_prefixes, &String.starts_with?(subject, &1 <> "."))
+  end
+
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
@@ -53,9 +96,13 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
           [
             "deploy.release.requested",
             "deploy.release.requested.#{state.node_id}",
-            # Request/reply surfaces (static subjects for request/reply handlers)
+            # Request/reply surfaces (static subjects for request/reply handlers).
+            # The scoped mirrors are exclusive (see subscribe/2) and are how the peer
+            # forwards a query it could not answer locally.
             "deploy.release.status",
-            "deploy.job.status"
+            "deploy.release.status.#{state.node_id}",
+            "deploy.job.status",
+            "deploy.job.status.#{state.node_id}"
           ]
           |> Enum.map(&subscribe(conn, &1))
           |> Enum.filter(&(not is_nil(&1)))
@@ -288,7 +335,16 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   defp handle_job_status_by_id(msg, job_id, state) do
     case BotArmyDeployPipeline.JobTracker.get_job(job_id) do
       nil ->
-        response = BotArmyLibraryRuntime.NATS.Reply.error("Job not found: #{job_id}", :not_found)
+        # Not on this node is not the same as not existing: the job may be in the
+        # other node's table, because each node only records the deploys it ran. Ask
+        # first, report second. A node-scoped request is already the peer's question,
+        # so it answers from its own table and stops there.
+        response =
+          case peer_answer(msg, state) do
+            nil -> BotArmyLibraryRuntime.NATS.Reply.error("Job not found: #{job_id}", :not_found)
+            body -> body
+          end
+
         if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
 
       job ->
@@ -332,7 +388,7 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   # JobTracker, "is it deployed?" grounds on the ledger (which survives
   # pipeline restarts).
   defp handle_release_status(msg, state) do
-    response =
+    {response, status} =
       try do
         release_status_response(msg, state)
       rescue
@@ -341,27 +397,68 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
             "[ReleaseStatus] handler error: " <> Exception.format(:error, e, __STACKTRACE__)
           )
 
-          BotArmyLibraryRuntime.NATS.Reply.error(
-            "status lookup failed: " <> Exception.message(e),
-            :internal_error
-          )
+          {BotArmyLibraryRuntime.NATS.Reply.error(
+             "status lookup failed: " <> Exception.message(e),
+             :internal_error
+           ), :internal_error}
+      end
+
+    # "none" is the honest local answer and the wrong fleet answer: the ledger and the job
+    # table live on the node that ran the deploy. Forward before saying it is not there.
+    response =
+      if status in [nil, "none", "unknown"] do
+        case peer_answer(msg, state) do
+          nil ->
+            response
+
+          body ->
+            case Jason.decode(body) do
+              {:ok, %{"ok" => true, "data" => %{"state" => peer_state}}}
+              when peer_state not in ["none", "unknown"] ->
+                body
+
+              _other ->
+                response
+            end
+        end
+      else
+        response
       end
 
     if state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
   end
 
+  # Returns `{reply, state_string}`; the caller needs the state to decide whether a local
+  # answer is complete enough to stop at.
   defp release_status_response(msg, state) do
     case Jason.decode(msg.body || "{}") do
       {:ok, %{"bot" => bot} = params} when is_binary(bot) and bot != "" ->
         target = params["target"] || state.node_id
+        status = release_status(bot, target, params["version"])
 
-        BotArmyLibraryRuntime.NATS.Reply.ok(release_status(bot, target, params["version"]))
+        {BotArmyLibraryRuntime.NATS.Reply.ok(status), status["state"]}
 
       _ ->
-        BotArmyLibraryRuntime.NATS.Reply.error(
-          "bot is required: {\"bot\": \"name\", \"target\": \"air\", \"version\": \"1.2.3\"}",
-          :invalid_input
-        )
+        {BotArmyLibraryRuntime.NATS.Reply.error(
+           ~s(bot is required: {"bot": "name", "target": "air", "version": "1.2.3"}),
+           :invalid_input
+         ), "invalid_input"}
+    end
+  end
+
+  # A peer question, or nil when this node has nobody to ask. The node-scoped subject is
+  # how the peer was asked, so a node-scoped request answers locally and goes no further.
+  defp peer_answer(msg, state) do
+    cond do
+      is_nil(state.conn) -> nil
+      node_scoped_status?(msg.topic) -> nil
+      not is_nil(msg.reply_to) ->
+        ask_peer(state.node_id, msg.topic, msg.body, fn subject, body, timeout ->
+          Gnat.request(state.conn, subject, body, receive_timeout: timeout)
+        end)
+
+      true ->
+        nil
     end
   end
 
