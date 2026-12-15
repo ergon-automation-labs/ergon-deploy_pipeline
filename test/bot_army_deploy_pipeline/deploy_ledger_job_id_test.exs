@@ -40,9 +40,13 @@ defmodule BotArmyDeployPipeline.DeployLedgerJobIdTest do
   defp dispatch(bot, node, version, tag, job_id) do
     ensure_ledger()
     DeployLedger.record_dispatched(bot, node, version, tag, job_id)
-    # cast — wait until the line is on disk
+    # cast — wait until THIS line is on disk. Waiting for the job id is not enough:
+    # two dispatches of the same id are two casts, and the first makes `=~ job_id` true
+    # for both, so the second read could see one line and the test would call that order.
     eventually(fn ->
-      File.read!(Application.get_env(:bot_army_deploy_pipeline, :deploy_pending_path)) =~ job_id
+      Application.get_env(:bot_army_deploy_pipeline, :deploy_pending_path)
+      |> File.read!()
+      |> String.contains?(~s("version":"#{version}"))
     end)
   end
 
