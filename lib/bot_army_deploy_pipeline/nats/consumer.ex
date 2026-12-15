@@ -260,16 +260,40 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   defp deploy_request_subject?(_topic), do: false
 
   defp handle_request_reply(msg, state) do
-    case msg.topic do
-      "deploy.job.status" ->
-        handle_job_status_request(msg, state)
-
-      "deploy.release.status" ->
-        handle_release_status(msg, state)
-
-      _ ->
+    # The node-scoped mirror reaches the same handler as the public subject: it IS the
+    # same question, asked by the peer instead of by a person. Matching on the literal
+    # topic left `deploy.job.status.mini` falling through to "Unknown request/reply
+    # subject", so the forward this node had just made timed out — measured 2026-12-15 in
+    # mini's log: `Received NATS message on subject: deploy.job.status.mini` immediately
+    # followed by `Unknown request/reply subject: deploy.job.status.mini`.
+    # The message keeps its own topic (peer_answer/2 reads it to decide whether this
+    # request may be forwarded again), so the scope is passed alongside, not written into.
+    case status_subject(msg.topic) do
+      nil ->
         Logger.debug("Unknown request/reply subject: #{msg.topic}")
+
+      "deploy.job.status" = subject ->
+        handle_job_status_request(subject, msg, state)
+
+      "deploy.release.status" = subject ->
+        handle_release_status(subject, msg, state)
     end
+  end
+
+  @doc """
+  The public status subject a request belongs to, or nil when it is not one.
+
+  A node-scoped mirror (`deploy.job.status.mini`) condenses to its public subject, so both
+  reach the same handler. Everything else — including the `_INBOX` traffic that also lands
+  on the request/reply path — is nil, which is why the caller keeps a debug catch-all
+  instead of crashing on an unrelated subject.
+  """
+  @spec status_subject(String.t()) :: String.t() | nil
+  def status_subject(topic) do
+    condensed =
+      if node_scoped_status?(topic), do: String.replace(topic, ~r/\.[^.]*$/, ""), else: topic
+
+    if condensed in @node_scoped_prefixes, do: condensed
   end
 
   # The one door here that cannot answer without a field. The row is where both the refusal
@@ -291,8 +315,7 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
 
   # Handle request/reply for deploy.job.status
   # Request body: {"job_id": "deploy-1234567890-xxxx"}
-  defp handle_job_status_request(msg, state) do
-    subject = "deploy.job.status"
+  defp handle_job_status_request(subject, msg, state) do
     required = Requirements.required(@requires, subject)
 
     case Jason.decode(msg.body || "{}") do
@@ -387,7 +410,9 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
   # state with the durable DeployLedger: "is it going now?" answers from
   # JobTracker, "is it deployed?" grounds on the ledger (which survives
   # pipeline restarts).
-  defp handle_release_status(msg, state) do
+  # `subject` is not read: this door has no required fields, so the scoped mirror and the
+  # public subject take exactly the same path.
+  defp handle_release_status(_subject, msg, state) do
     {response, status} =
       try do
         release_status_response(msg, state)

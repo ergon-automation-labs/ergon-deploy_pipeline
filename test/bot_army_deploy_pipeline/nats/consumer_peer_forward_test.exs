@@ -73,6 +73,30 @@ defmodule BotArmyDeployPipeline.NATS.ConsumerPeerForwardTest do
     end
   end
 
+  describe "the node-scoped mirror reaches the same handler" do
+    # Before this, `handle_request_reply/2` matched the literal topic strings, so the
+    # forward arrived and fell through to "Unknown request/reply subject" — mini's log,
+    # 2026-12-15 13:26:00, two debug lines 0 ms apart. The forward then timed out and the
+    # caller still got "not found", for a job that had just been created on that node.
+    test "both mirrors condense to their public subject" do
+      assert Consumer.status_subject("deploy.job.status.mini") == "deploy.job.status"
+      assert Consumer.status_subject("deploy.release.status.air") == "deploy.release.status"
+    end
+
+    test "the public subjects are their own subject" do
+      assert Consumer.status_subject("deploy.job.status") == "deploy.job.status"
+      assert Consumer.status_subject("deploy.release.status") == "deploy.release.status"
+    end
+
+    test "anything else is nil, so the caller's debug catch-all still catches it" do
+      # The request/reply path also carries subjects with a reply inbox that are not
+      # status doors. A CaseClauseError there would take down the consumer.
+      assert Consumer.status_subject("events.fitness.workout.logged") == nil
+      assert Consumer.status_subject("deploy.job.statusx.mini") == nil
+      assert Consumer.status_subject("_INBOX.abc123") == nil
+    end
+  end
+
   describe "the node-scoped mirror is not a loop" do
     test "status subjects have a node-scoped mirror; anything else does not" do
       assert Consumer.node_scoped_status?("deploy.job.status.mini")
