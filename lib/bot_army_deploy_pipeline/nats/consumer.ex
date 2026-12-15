@@ -364,8 +364,37 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
         # so it answers from its own table and stops there.
         response =
           case peer_answer(msg, state) do
-            nil -> BotArmyLibraryRuntime.NATS.Reply.error("Job not found: #{job_id}", :not_found)
-            body -> body
+            nil ->
+              # Last resort: the ledger. It is a file on this node, written before the
+              # deploy script runs and updated after, so it survives the very restart that
+              # empties the job table. Without this, asking about a job id that the
+              # pipeline's own redeploy wiped answered "not found" for a deploy that had
+              # completed seconds earlier (2026-12-15, twice).
+              case BotArmyDeployPipeline.DeployLedger.by_job_id(job_id) do
+                nil ->
+                  BotArmyLibraryRuntime.NATS.Reply.error("Job not found: #{job_id}", :not_found)
+
+                record ->
+                  status = record["status"]
+
+                  BotArmyLibraryRuntime.NATS.Reply.ok(%{
+                    "job_id" => job_id,
+                    "state" => ledger_job_state(status),
+                    "bot" => record["bot"],
+                    "target" => record["node"],
+                    "version" => record["version"],
+                    "current_step" => "Complete (from the deploy ledger)",
+                    "started_at" => record["dispatched_at"],
+                    # The ledger knows what the script recorded, not what a live beam is
+                    # doing now. `completed` means the script's own beam check passed at
+                    # the time; `completed_unverified` means exit 0 with no proof.
+                    "verified_running" => status in ["completed", "reconciled"],
+                    "source" => "deploy_ledger"
+                  })
+              end
+
+            body ->
+              body
           end
 
         if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
@@ -387,6 +416,21 @@ defmodule BotArmyDeployPipeline.NATS.Consumer do
 
         response = BotArmyLibraryRuntime.NATS.Reply.ok(response_data)
         if msg.reply_to && state.conn, do: Gnat.pub(state.conn, msg.reply_to, response)
+    end
+  end
+
+  # The ledger's own words, mapped onto the door's state field. `reconciled` is the ledger
+  # saying "the script's record agrees", which is what "completed" means to a caller.
+  defp ledger_job_state(status) do
+    case status do
+      "completed" -> "completed"
+      "reconciled" -> "completed"
+      "reconciled_failed" -> "failed"
+      "failed" -> "failed"
+      "verification_failed" -> "failed"
+      "completed_unverified" -> "completed"
+      "reconciled_unverified" -> "completed"
+      _ -> "unknown"
     end
   end
 

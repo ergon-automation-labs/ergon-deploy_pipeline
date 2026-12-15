@@ -142,7 +142,8 @@ defmodule BotArmyDeployPipeline.Skills.Deploy do
            repo_slug,
            release_tag,
            version,
-           target
+           target,
+           ctx[:job_id]
          ) do
       {:ok, result} ->
         Logger.info("[Deploy] v1 succeeded: #{inspect(result)}")

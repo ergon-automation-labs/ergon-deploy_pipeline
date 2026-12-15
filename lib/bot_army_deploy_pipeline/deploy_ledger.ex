@@ -36,6 +36,13 @@ defmodule BotArmyDeployPipeline.DeployLedger do
   alias BotArmyLibraryRuntime.NATS.Publisher
 
   @pending_path "/var/log/bot_army/deploy_pipeline_pending.jsonl"
+
+  # The ledger is a file, so a test can point it at a temp path instead of the fleet's
+  # record. It is also the only durable trace of a job id: JobTracker lives in ETS and
+  # dies with the beam, which is why `deploy.job.status` used to answer "not found" for a
+  # deploy that had succeeded moments earlier — measured 2026-12-15, twice, for jobs that
+  # the redeploy of the pipeline itself had wiped.
+  defp pending_path, do: Application.get_env(:bot_army_deploy_pipeline, :deploy_pending_path, @pending_path)
   @scan_interval_ms 60_000
   @first_scan_delay_ms 20_000
   # Younger than this: the deploy script may still be running (salt apply can
@@ -53,8 +60,15 @@ defmodule BotArmyDeployPipeline.DeployLedger do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
-  def record_dispatched(bot, node, version, tag) do
-    GenServer.cast(__MODULE__, {:dispatched, bot, node, version, tag})
+  @doc """
+  Record a dispatch before the deploy script runs.
+
+  `job_id` is optional so the shape stays callable from anywhere, but it is the field the
+  operator actually holds: without it, `deploy.job.status` can only answer from the ETS
+  table, and every pipeline restart turns a finished job into "not found".
+  """
+  def record_dispatched(bot, node, version, tag, job_id \\ nil) do
+    GenServer.cast(__MODULE__, {:dispatched, bot, node, version, tag, job_id})
   end
 
   def record_finished(bot, node, version, status) do
@@ -70,9 +84,24 @@ defmodule BotArmyDeployPipeline.DeployLedger do
   """
   @spec latest(String.t(), String.t()) :: map() | nil
   def latest(bot, node) do
-    @pending_path
+    pending_path()
     |> read_lines()
     |> Enum.filter(&(&1["bot"] == bot and &1["node"] == node))
+    |> Enum.sort_by(&(&1["dispatched_at"] || ""), :desc)
+    |> List.first()
+  end
+
+  @doc """
+  The ledger record for a job id, or nil.
+
+  Lets `deploy.job.status` answer for a job this node ran but no longer remembers: the
+  ETS table is wiped by a restart, the ledger line is not.
+  """
+  @spec by_job_id(String.t()) :: map() | nil
+  def by_job_id(job_id) when is_binary(job_id) do
+    pending_path()
+    |> read_lines()
+    |> Enum.filter(&(&1["job_id"] == job_id))
     |> Enum.sort_by(&(&1["dispatched_at"] || ""), :desc)
     |> List.first()
   end
@@ -86,17 +115,18 @@ defmodule BotArmyDeployPipeline.DeployLedger do
   end
 
   @impl true
-  def handle_cast({:dispatched, bot, node, version, tag}, state) do
+  def handle_cast({:dispatched, bot, node, version, tag, job_id}, state) do
     record = %{
       "bot" => bot,
       "node" => node,
       "version" => version,
       "tag" => tag,
+      "job_id" => job_id,
       "dispatched_at" => DateTime.utc_now() |> DateTime.to_iso8601(),
       "status" => "dispatched"
     }
 
-    append_line(@pending_path, record)
+    append_line(pending_path(), record)
     Logger.info("[Ledger] Dispatched: #{bot}/#{node} v#{version}")
     {:noreply, state}
   end
@@ -116,7 +146,7 @@ defmodule BotArmyDeployPipeline.DeployLedger do
   # -- Reconciliation --------------------------------------------------------
 
   defp reconcile do
-    lines = read_lines(@pending_path)
+    lines = read_lines(pending_path())
     now = DateTime.utc_now()
 
     {updated_lines, reconciled?} =
@@ -150,7 +180,7 @@ defmodule BotArmyDeployPipeline.DeployLedger do
       end)
 
     if reconciled? do
-      rewrite_lines(@pending_path, updated_lines)
+      rewrite_lines(pending_path(), updated_lines)
     end
 
     prune_old(updated_lines, now)
@@ -299,7 +329,7 @@ defmodule BotArmyDeployPipeline.DeployLedger do
   end
 
   defp update_status(bot, node, version, status) do
-    lines = read_lines(@pending_path)
+    lines = read_lines(pending_path())
 
     updated =
       Enum.map(lines, fn line ->
@@ -312,7 +342,7 @@ defmodule BotArmyDeployPipeline.DeployLedger do
       end)
 
     if updated != lines do
-      rewrite_lines(@pending_path, updated)
+      rewrite_lines(pending_path(), updated)
       # Also update fleet state when deployment completes
       if status in ["completed", "failed"] do
         record_fleet_state(bot, version, node, status)
@@ -365,7 +395,7 @@ defmodule BotArmyDeployPipeline.DeployLedger do
       end)
 
     if length(kept) != length(lines) do
-      rewrite_lines(@pending_path, kept)
+      rewrite_lines(pending_path(), kept)
     end
   end
 

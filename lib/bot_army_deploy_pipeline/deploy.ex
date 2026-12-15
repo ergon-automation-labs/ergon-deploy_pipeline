@@ -23,7 +23,7 @@ defmodule BotArmyDeployPipeline.Deploy do
   Reads pillar to determine which node(s) run this bot, then invokes
   deploy_bot_with_summary.sh for each node.
   """
-  def deploy_v1(bot_short, repo_slug, release_tag, version, target \\ nil) do
+  def deploy_v1(bot_short, repo_slug, release_tag, version, target \\ nil, job_id \\ nil) do
     Logger.info(
       "[Deploy.v1] Starting deployment: bot=#{bot_short} repo=#{repo_slug} tag=#{release_tag} v=#{version} target=#{inspect(target)}"
     )
@@ -39,7 +39,7 @@ defmodule BotArmyDeployPipeline.Deploy do
       case nodes do
         {:ok, [_ | _] = nodes} ->
           Logger.info("[Deploy.v1] Target nodes: #{inspect(nodes)}")
-          deploy_to_nodes(bot_short, nodes, release_tag, version)
+          deploy_to_nodes(bot_short, nodes, release_tag, version, job_id)
 
         {:error, reason} ->
           Logger.error("[Deploy.v1] Invalid target #{inspect(target)}: #{inspect(reason)}")
@@ -102,11 +102,11 @@ defmodule BotArmyDeployPipeline.Deploy do
     {:ok, ["air"]}
   end
 
-  defp deploy_to_nodes(bot_short, nodes, release_tag, version) do
+  defp deploy_to_nodes(bot_short, nodes, release_tag, version, job_id) do
     results =
       nodes
       |> Enum.map(fn node ->
-        case deploy_to_node(bot_short, node, release_tag, version) do
+        case deploy_to_node(bot_short, node, release_tag, version, job_id) do
           {:ok, verification} -> {:ok, node, verification}
           {:error, reason} -> {:error, node, reason}
         end
@@ -134,7 +134,7 @@ defmodule BotArmyDeployPipeline.Deploy do
     end
   end
 
-  defp deploy_to_node(bot_short, node, release_tag, version) do
+  defp deploy_to_node(bot_short, node, release_tag, version, job_id) do
     Logger.info(
       "[Deploy.v1] Deploying to #{node}: #{bot_short} (tag=#{release_tag}, v=#{version})"
     )
@@ -143,7 +143,7 @@ defmodule BotArmyDeployPipeline.Deploy do
 
     case File.exists?(script_path) do
       true ->
-        invoke_deploy_script(script_path, bot_short, node, release_tag, version)
+        invoke_deploy_script(script_path, bot_short, node, release_tag, version, job_id)
 
       false ->
         Logger.error("[Deploy.v1] Script not found: #{script_path}")
@@ -151,7 +151,7 @@ defmodule BotArmyDeployPipeline.Deploy do
     end
   end
 
-  defp invoke_deploy_script(script_path, bot_short, node, release_tag, version) do
+  defp invoke_deploy_script(script_path, bot_short, node, release_tag, version, job_id) do
     Logger.info("[Deploy.v1] Invoking: #{script_path} #{bot_short} #{node}")
 
     # Run the deploy script as abby (the deploy user with ssh keys + NOPASSWD
@@ -164,7 +164,7 @@ defmodule BotArmyDeployPipeline.Deploy do
     # pipeline ITSELF, the launchctl kickstart in the script kills this beam
     # mid-call — the pending record is what lets the next boot reconcile the
     # deploy and publish the late ops.deploy.complete.
-    DeployLedger.record_dispatched(bot_short, node, version, release_tag)
+    DeployLedger.record_dispatched(bot_short, node, version, release_tag, job_id)
 
     case System.cmd("sudo", ["-n", "-u", "abby", script_path, bot_short, node],
            stderr_to_stdout: true
